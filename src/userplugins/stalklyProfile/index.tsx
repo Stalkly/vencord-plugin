@@ -6,14 +6,24 @@ import definePlugin from "@utils/types";
 import { User } from "@vencord/discord-types";
 import { SelectedGuildStore } from "@webpack/common";
 
-const STALKLY_SECTION_ADDED = Symbol("StalklyProfile.SectionAdded");
-
 import { getStalklyProfile, StalklyApiError } from "./api";
 import StalklyDetailSections from "./DetailedTab";
 import { settings } from "./settings";
-import { ensureStalklyCspAllowed, formatRelativeTime, hideOnError } from "./utils";
+import { asButton, ensureStalklyCspAllowed, formatRelativeTime, hideOnError } from "./utils";
+
+/** Section lists that already have the Stalkly tab; Discord may run the patched code more than once per list. */
+const patchedSections = new WeakSet<object>();
 
 type CardVariant = "popout" | "sidebar" | "tab";
+
+/** What the card says for an API error; `null` hides the card (the user has no Stalkly profile). */
+function errorMessage(error: unknown): string | null {
+    if (!(error instanceof StalklyApiError)) return "Stalkly: couldn't load stats";
+    if (error.status === 404) return null;
+    if (error.status === 403 && error.code === "profile_hidden") return "Stalkly profile is hidden";
+    const known: Record<number, string> = { 401: "invalid API key", 429: "rate limited", 503: "under maintenance" };
+    return `Stalkly: ${known[error.status] ?? "couldn't load stats"}`;
+}
 
 function StalklyCard({ user, variant = "popout" }: { user: User; variant?: CardVariant; }) {
     const apiKey = settings.store.apiKey?.trim();
@@ -30,22 +40,8 @@ function StalklyCard({ user, variant = "popout" }: { user: User; variant?: CardV
     if (pending) return <div className={`${cardCls} vc-stalkly-loading`}>Stalkly</div>;
 
     if (error) {
-        if (error instanceof StalklyApiError) {
-            if (error.status === 404) return null;
-            if (error.status === 403 && error.code === "profile_hidden") {
-                return <div className={`${cardCls} vc-stalkly-muted`}>Stalkly profile is hidden</div>;
-            }
-            if (error.status === 401) {
-                return <div className={`${cardCls} vc-stalkly-muted`}>Stalkly: invalid API key</div>;
-            }
-            if (error.status === 429) {
-                return <div className={`${cardCls} vc-stalkly-muted`}>Stalkly: rate limited</div>;
-            }
-            if (error.status === 503) {
-                return <div className={`${cardCls} vc-stalkly-muted`}>Stalkly: under maintenance</div>;
-            }
-        }
-        return <div className={`${cardCls} vc-stalkly-muted`}>Stalkly: couldn't load stats</div>;
+        const message = errorMessage(error);
+        return message && <div className={`${cardCls} vc-stalkly-muted`}>{message}</div>;
     }
 
     if (!profile) return null;
@@ -58,12 +54,7 @@ function StalklyCard({ user, variant = "popout" }: { user: User; variant?: CardV
 
     return (
         <div className={cardCls}>
-            <div
-                className="vc-stalkly-header"
-                role="button"
-                tabIndex={0}
-                onClick={() => VencordNative.native.openExternal(profile.profile_url)}
-            >
+            <div className="vc-stalkly-header" {...asButton(() => VencordNative.native.openExternal(profile.profile_url))}>
                 <span className="vc-stalkly-title">Stalkly</span>
                 {profile.status && <span className={`vc-stalkly-dot vc-stalkly-dot-${profile.status}`} />}
             </div>
@@ -83,22 +74,17 @@ function StalklyCard({ user, variant = "popout" }: { user: User; variant?: CardV
                 <div className="vc-stalkly-muted">Stats hidden by user</div>
             ) : (
                 <div className="vc-stalkly-stats-grid">
-                    <div className="vc-stalkly-stat">
-                        <span className="vc-stalkly-stat-value">{stats.messages.toLocaleString()}</span>
-                        <span className="vc-stalkly-stat-label">Messages</span>
-                    </div>
-                    <div className="vc-stalkly-stat">
-                        <span className="vc-stalkly-stat-value">{stats.voice_text}</span>
-                        <span className="vc-stalkly-stat-label">Voice</span>
-                    </div>
-                    <div className="vc-stalkly-stat">
-                        <span className="vc-stalkly-stat-value">{stats.streak}</span>
-                        <span className="vc-stalkly-stat-label">Streak</span>
-                    </div>
-                    <div className="vc-stalkly-stat">
-                        <span className="vc-stalkly-stat-value">{isGuildScoped && stats.rank ? `#${stats.rank}` : "—"}</span>
-                        <span className="vc-stalkly-stat-label">Rank</span>
-                    </div>
+                    {([
+                        ["Messages", stats.messages.toLocaleString()],
+                        ["Voice", stats.voice_text],
+                        ["Streak", stats.streak],
+                        ["Rank", isGuildScoped && stats.rank ? `#${stats.rank}` : "—"],
+                    ] as const).map(([label, value]) => (
+                        <div className="vc-stalkly-stat" key={label}>
+                            <span className="vc-stalkly-stat-value">{value}</span>
+                            <span className="vc-stalkly-stat-label">{label}</span>
+                        </div>
+                    ))}
                 </div>
             )}
 
@@ -205,8 +191,8 @@ export default definePlugin({
 
     pushStalklySection(sections: any[], user: User) {
         try {
-            if (user.bot || sections[STALKLY_SECTION_ADDED]) return;
-            sections[STALKLY_SECTION_ADDED] = true;
+            if (user.bot || patchedSections.has(sections)) return;
+            patchedSections.add(sections);
             sections.push({ text: "Stalkly", section: "STALKLY" });
         } catch { }
     },

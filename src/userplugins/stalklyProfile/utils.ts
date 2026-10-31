@@ -1,5 +1,5 @@
 import { showNotification } from "@api/Notifications";
-import type { SyntheticEvent } from "react";
+import type { KeyboardEvent, SyntheticEvent } from "react";
 
 import { STALKLY_ORIGIN } from "./api";
 
@@ -56,6 +56,21 @@ export function formatDuration(totalSeconds: number): string {
     if (hours > 0) return `${hours}h ${minutes}m`;
     if (minutes > 0) return `${minutes}m`;
     return `${seconds}s`;
+}
+
+/** Props for a non-button element that acts as one: clickable, focusable and opened with Enter or Space. */
+export function asButton(onActivate: () => void) {
+    return {
+        role: "button",
+        tabIndex: 0,
+        onClick: onActivate,
+        onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onActivate();
+            }
+        },
+    };
 }
 
 export function hideOnError(e: SyntheticEvent<HTMLImageElement>) {

@@ -13,7 +13,7 @@ import {
     getVoiceTab,
     StalklyActivityEvent,
 } from "./api";
-import { formatDuration, formatEventType, formatRelativeTime, hideOnError } from "./utils";
+import { asButton, formatDuration, formatEventType, formatRelativeTime, hideOnError } from "./utils";
 
 const EVENT_LABELS: Record<string, string> = {
     VOICE_JOIN: "Joined voice",
@@ -58,24 +58,54 @@ function SectionStatus({ pending, empty }: { pending: boolean; empty?: boolean; 
     return <span className="vc-stalkly-muted">{pending ? "Loading…" : (empty ? "No data yet" : "Unavailable")}</span>;
 }
 
+/** A titled list: its rows once loaded, otherwise loading / no data / unavailable. */
+function ListSection<T>({ title, pending, failed, items, children }: {
+    title: string; pending: boolean; failed: boolean; items: T[]; children: (item: T) => ReactNode;
+}) {
+    return (
+        <Section title={title}>
+            {pending || failed || items.length === 0
+                ? <SectionStatus pending={pending} empty={!failed} />
+                : <div className="vc-stalkly-table">{items.map(children)}</div>}
+        </Section>
+    );
+}
+
+function RowIcon({ src, name, round }: { src?: string; name: string; round?: boolean; }) {
+    const cls = round ? "vc-stalkly-row-icon vc-stalkly-row-icon-round" : "vc-stalkly-row-icon";
+    return src
+        ? <img src={src} alt={name} className={cls} onError={hideOnError} />
+        : <div className={`${cls} vc-stalkly-row-icon-fallback`}>{name.charAt(0)}</div>;
+}
+
+function RowText({ name, sub }: { name: string; sub: string; }) {
+    return (
+        <div className="vc-stalkly-row-info">
+            <span className="vc-stalkly-row-name">{name}</span>
+            <span className="vc-stalkly-row-sub">{sub}</span>
+        </div>
+    );
+}
+
+function ChannelRow({ channel, right }: {
+    channel: { name: string; guild_id: string; guild_name: string; guild_icon?: string; }; right: ReactNode;
+}) {
+    return (
+        <div className="vc-stalkly-table-row">
+            <RowIcon src={cdnGuildIconUrl(channel.guild_id, channel.guild_icon)} name={channel.guild_name} />
+            <RowText name={channel.name} sub={channel.guild_name} />
+            <div className="vc-stalkly-row-stats">{right}</div>
+        </div>
+    );
+}
+
 function PersonRow({ userId, avatar, name, guildName, right }: {
     userId: string; avatar?: string; name: string; guildName: string; right: ReactNode;
 }) {
     return (
-        <div
-            className="vc-stalkly-table-row vc-stalkly-table-row-clickable"
-            role="button"
-            tabIndex={0}
-            onClick={() => openUserProfile(userId)}
-        >
-            {avatar
-                ? <img src={cdnAvatarUrl(userId, avatar)} alt={name} className="vc-stalkly-row-icon vc-stalkly-row-icon-round" onError={hideOnError} />
-                : <div className="vc-stalkly-row-icon vc-stalkly-row-icon-round vc-stalkly-row-icon-fallback">{name.charAt(0)}</div>
-            }
-            <div className="vc-stalkly-row-info">
-                <span className="vc-stalkly-row-name">{name}</span>
-                <span className="vc-stalkly-row-sub">{guildName}</span>
-            </div>
+        <div className="vc-stalkly-table-row vc-stalkly-table-row-clickable" {...asButton(() => openUserProfile(userId))}>
+            <RowIcon src={cdnAvatarUrl(userId, avatar)} name={name} round />
+            <RowText name={name} sub={guildName} />
             <div className="vc-stalkly-row-stats">{right}</div>
         </div>
     );
@@ -108,26 +138,15 @@ function ActivityChart({ msgs, voice, labels }: { msgs: number[]; voice: number[
     );
 }
 
-function ActivityDistributionSection({ userId }: { userId: string; }) {
-    const [mode, setMode] = useState<"hourly" | "weekly">("hourly");
-    const [dist, error, pending] = useAwaiter(() => getDistribution(userId), { deps: [userId], fallbackValue: null });
+const CHART_MODES = {
+    hourly: { label: "Hourly", axis: ["00:00", "12:00", "23:00"] },
+    weekly: { label: "Weekly", axis: ["Mon", "Thu", "Sun"] },
+} as const;
+type ChartMode = keyof typeof CHART_MODES;
 
-    const toggle = (
-        <div className="vc-stalkly-chart-toggle">
-            <button
-                className={mode === "hourly" ? "vc-stalkly-toggle-btn vc-stalkly-toggle-btn-active" : "vc-stalkly-toggle-btn"}
-                onClick={() => setMode("hourly")}
-            >
-                Hourly
-            </button>
-            <button
-                className={mode === "weekly" ? "vc-stalkly-toggle-btn vc-stalkly-toggle-btn-active" : "vc-stalkly-toggle-btn"}
-                onClick={() => setMode("weekly")}
-            >
-                Weekly
-            </button>
-        </div>
-    );
+function ActivityDistributionSection({ userId }: { userId: string; }) {
+    const [mode, setMode] = useState<ChartMode>("hourly");
+    const [dist, error, pending] = useAwaiter(() => getDistribution(userId), { deps: [userId], fallbackValue: null });
 
     if (pending || error || !dist) {
         return (
@@ -137,11 +156,19 @@ function ActivityDistributionSection({ userId }: { userId: string; }) {
         );
     }
 
-    const msgs = mode === "hourly" ? dist.msgs_hourly : dist.msgs_weekly;
-    const voice = mode === "hourly" ? dist.voice_hourly : dist.voice_weekly;
-    const labels = mode === "hourly"
-        ? ["00:00", "12:00", "23:00"]
-        : ["Mon", "Thu", "Sun"];
+    const toggle = (
+        <div className="vc-stalkly-chart-toggle">
+            {(Object.keys(CHART_MODES) as ChartMode[]).map(m => (
+                <button
+                    key={m}
+                    className={m === mode ? "vc-stalkly-toggle-btn vc-stalkly-toggle-btn-active" : "vc-stalkly-toggle-btn"}
+                    onClick={() => setMode(m)}
+                >
+                    {CHART_MODES[m].label}
+                </button>
+            ))}
+        </div>
+    );
 
     return (
         <Section title="Activity Distribution" extra={toggle}>
@@ -149,125 +176,101 @@ function ActivityDistributionSection({ userId }: { userId: string; }) {
                 <span className="vc-stalkly-legend-item"><span className="vc-stalkly-legend-dot vc-stalkly-legend-dot-msgs" />Messages</span>
                 <span className="vc-stalkly-legend-item"><span className="vc-stalkly-legend-dot vc-stalkly-legend-dot-voice" />Voice</span>
             </div>
-            <ActivityChart msgs={msgs} voice={voice} labels={labels} />
+            <ActivityChart
+                msgs={mode === "hourly" ? dist.msgs_hourly : dist.msgs_weekly}
+                voice={mode === "hourly" ? dist.voice_hourly : dist.voice_weekly}
+                labels={[...CHART_MODES[mode].axis]}
+            />
         </Section>
     );
 }
 
 function VoiceSection({ userId }: { userId: string; }) {
     const [voice, error, pending] = useAwaiter(() => getVoiceTab(userId), { deps: [userId], fallbackValue: null });
-
-    const channels = voice?.top_channels.filter(c => c.sessions > 0 || c.seconds > 0) ?? [];
-    const contacts = voice?.contacts.filter(c => c.sessions > 0 || c.total_seconds > 0) ?? [];
     const failed = !pending && (!!error || !voice);
 
     return (
         <>
-            <Section title="Voice — Top Channels">
-                {(pending || failed || channels.length === 0) ? (
-                    <SectionStatus pending={pending} empty={!failed} />
-                ) : (
-                    <div className="vc-stalkly-table">
-                        {channels.map(c => (
-                            <div className="vc-stalkly-table-row" key={c.channel_id}>
-                                {c.guild_icon
-                                    ? <img src={cdnGuildIconUrl(c.guild_id, c.guild_icon)} alt={c.guild_name} className="vc-stalkly-row-icon" onError={hideOnError} />
-                                    : <div className="vc-stalkly-row-icon vc-stalkly-row-icon-fallback">{c.guild_name.charAt(0)}</div>
-                                }
-                                <div className="vc-stalkly-row-info">
-                                    <span className="vc-stalkly-row-name">{c.name}</span>
-                                    <span className="vc-stalkly-row-sub">{c.guild_name}</span>
-                                </div>
-                                <div className="vc-stalkly-row-stats">
-                                    <span>{c.sessions} sess.</span>
-                                    <span>{formatDuration(c.seconds)}</span>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
+            <ListSection
+                title="Voice — Top Channels"
+                pending={pending}
+                failed={failed}
+                items={voice?.top_channels.filter(c => c.sessions > 0 || c.seconds > 0) ?? []}
+            >
+                {c => (
+                    <ChannelRow
+                        key={c.channel_id}
+                        channel={c}
+                        right={<><span>{c.sessions} sess.</span><span>{formatDuration(c.seconds)}</span></>}
+                    />
                 )}
-            </Section>
+            </ListSection>
 
-            <Section title="Voice — Frequent Contacts">
-                {(pending || failed || contacts.length === 0) ? (
-                    <SectionStatus pending={pending} empty={!failed} />
-                ) : (
-                    <div className="vc-stalkly-table">
-                        {contacts.map(c => (
-                            <PersonRow
-                                key={c.user_id}
-                                userId={c.user_id}
-                                avatar={c.avatar}
-                                name={c.name}
-                                guildName={c.guild_name}
-                                right={
-                                    <>
-                                        <span>{c.sessions} sess.</span>
-                                        <span>{formatDuration(c.total_seconds)}</span>
-                                        <span className="vc-stalkly-row-sub">avg {formatDuration(c.avg_seconds)}</span>
-                                    </>
-                                }
-                            />
-                        ))}
-                    </div>
+            <ListSection
+                title="Voice — Frequent Contacts"
+                pending={pending}
+                failed={failed}
+                items={voice?.contacts.filter(c => c.sessions > 0 || c.total_seconds > 0) ?? []}
+            >
+                {c => (
+                    <PersonRow
+                        key={c.user_id}
+                        userId={c.user_id}
+                        avatar={c.avatar}
+                        name={c.name}
+                        guildName={c.guild_name}
+                        right={
+                            <>
+                                <span>{c.sessions} sess.</span>
+                                <span>{formatDuration(c.total_seconds)}</span>
+                                <span className="vc-stalkly-row-sub">avg {formatDuration(c.avg_seconds)}</span>
+                            </>
+                        }
+                    />
                 )}
-            </Section>
+            </ListSection>
         </>
     );
 }
 
 function MessagesSection({ userId }: { userId: string; }) {
     const [msgs, error, pending] = useAwaiter(() => getMessageTab(userId), { deps: [userId], fallbackValue: null });
-
-    const channels = msgs?.top_channels.filter(c => c.count > 0) ?? [];
-    const contacts = msgs?.contacts.filter(c => c.count > 0) ?? [];
     const failed = !pending && (!!error || !msgs);
 
     return (
         <>
-            <Section title="Messages — Top Channels">
-                {(pending || failed || channels.length === 0) ? (
-                    <SectionStatus pending={pending} empty={!failed} />
-                ) : (
-                    <div className="vc-stalkly-table">
-                        {channels.map(c => (
-                            <div className="vc-stalkly-table-row" key={c.channel_id}>
-                                {c.guild_icon
-                                    ? <img src={cdnGuildIconUrl(c.guild_id, c.guild_icon)} alt={c.guild_name} className="vc-stalkly-row-icon" onError={hideOnError} />
-                                    : <div className="vc-stalkly-row-icon vc-stalkly-row-icon-fallback">{c.guild_name.charAt(0)}</div>
-                                }
-                                <div className="vc-stalkly-row-info">
-                                    <span className="vc-stalkly-row-name">{c.name}</span>
-                                    <span className="vc-stalkly-row-sub">{c.guild_name}</span>
-                                </div>
-                                <div className="vc-stalkly-row-stats">
-                                    <span>{c.count.toLocaleString()} msgs</span>
-                                    <span>{Math.min(100, Math.round(c.share * 100))}%</span>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
+            <ListSection
+                title="Messages — Top Channels"
+                pending={pending}
+                failed={failed}
+                items={msgs?.top_channels.filter(c => c.count > 0) ?? []}
+            >
+                {c => (
+                    <ChannelRow
+                        key={c.channel_id}
+                        channel={c}
+                        right={<><span>{c.count.toLocaleString()} msgs</span><span>{Math.min(100, Math.round(c.share * 100))}%</span></>}
+                    />
                 )}
-            </Section>
+            </ListSection>
 
-            <Section title="Messages — Reply Contacts">
-                {(pending || failed || contacts.length === 0) ? (
-                    <SectionStatus pending={pending} empty={!failed} />
-                ) : (
-                    <div className="vc-stalkly-table">
-                        {contacts.map(c => (
-                            <PersonRow
-                                key={c.user_id}
-                                userId={c.user_id}
-                                avatar={c.avatar}
-                                name={c.name}
-                                guildName={c.guild_name}
-                                right={<span>{c.count} replies</span>}
-                            />
-                        ))}
-                    </div>
+            <ListSection
+                title="Messages — Reply Contacts"
+                pending={pending}
+                failed={failed}
+                items={msgs?.contacts.filter(c => c.count > 0) ?? []}
+            >
+                {c => (
+                    <PersonRow
+                        key={c.user_id}
+                        userId={c.user_id}
+                        avatar={c.avatar}
+                        name={c.name}
+                        guildName={c.guild_name}
+                        right={<span>{c.count} replies</span>}
+                    />
                 )}
-            </Section>
+            </ListSection>
         </>
     );
 }
@@ -277,11 +280,8 @@ function LastSeenWidget({ event }: { event: StalklyActivityEvent; }) {
     return (
         <Section title="Last Seen">
             <div className="vc-stalkly-lastseen">
-                <div className="vc-stalkly-row-icon vc-stalkly-row-icon-fallback">{(event.guild_name ?? "?").charAt(0)}</div>
-                <div className="vc-stalkly-row-info">
-                    <span className="vc-stalkly-row-name">{event.guild_name ?? meta.label}</span>
-                    <span className="vc-stalkly-row-sub">{event.channel_name ?? meta.label}</span>
-                </div>
+                <RowIcon name={event.guild_name ?? "?"} />
+                <RowText name={event.guild_name ?? meta.label} sub={event.channel_name ?? meta.label} />
                 <div className="vc-stalkly-row-stats">
                     <span>{formatRelativeTime(event.timestamp)}</span>
                     {typeof event.voice_count === "number" && (
@@ -296,23 +296,19 @@ function LastSeenWidget({ event }: { event: StalklyActivityEvent; }) {
 function ActivityFeedSection({ userId }: { userId: string; }) {
     const [page, error, pending] = useAwaiter(() => getActivityFeed(userId, 20), { deps: [userId], fallbackValue: null });
     const failed = !pending && (!!error || !page);
+    const events = page?.events ?? [];
+    const status = pending || failed || events.length === 0
+        ? <SectionStatus pending={pending} empty={!failed} />
+        : null;
 
     return (
         <>
-            {pending || failed || page!.events.length === 0 ? (
-                <Section title="Last Seen">
-                    <SectionStatus pending={pending} empty={!failed} />
-                </Section>
-            ) : (
-                <LastSeenWidget event={page!.events[0]} />
-            )}
+            {status ? <Section title="Last Seen">{status}</Section> : <LastSeenWidget event={events[0]} />}
 
             <Section title="Recent Activity">
-                {pending || failed || page!.events.length === 0 ? (
-                    <SectionStatus pending={pending} empty={!failed} />
-                ) : (
+                {status ?? (
                     <div className="vc-stalkly-timeline">
-                        {page!.events.map(evt => {
+                        {events.map(evt => {
                             const meta = eventMeta(evt.type);
                             return (
                                 <div className="vc-stalkly-timeline-row" key={evt.id}>

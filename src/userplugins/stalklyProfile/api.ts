@@ -168,26 +168,22 @@ interface CacheEntry<T> {
 }
 
 const cache = new Map<string, CacheEntry<unknown>>();
+/** The API key the cached answers belong to; a new key must not see the old key's results or errors. */
+let cacheOwner = "";
 
-export function clearStalklyCache() {
-    cache.clear();
-}
+type Params = Record<string, string | number | undefined>;
 
-export function cdnAvatarUrl(userId: string, hash?: string, size = 64): string | undefined {
+/** Discord CDN image for a user avatar or guild icon hash; animated hashes start with "a_". */
+function cdnUrl(kind: "avatars" | "icons", id: string, hash: string | undefined, size: number): string | undefined {
     if (!hash) return undefined;
     const ext = hash.startsWith("a_") ? "gif" : "png";
-    return `https://cdn.discordapp.com/avatars/${userId}/${hash}.${ext}?size=${size}`;
+    return `https://cdn.discordapp.com/${kind}/${id}/${hash}.${ext}?size=${size}`;
 }
 
-export function cdnGuildIconUrl(guildId: string, hash?: string, size = 32): string | undefined {
-    if (!hash) return undefined;
-    const ext = hash.startsWith("a_") ? "gif" : "png";
-    return `https://cdn.discordapp.com/icons/${guildId}/${hash}.${ext}?size=${size}`;
-}
+export const cdnAvatarUrl = (userId: string, hash?: string) => cdnUrl("avatars", userId, hash, 64);
+export const cdnGuildIconUrl = (guildId: string, hash?: string) => cdnUrl("icons", guildId, hash, 32);
 
-async function apiFetch<T>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
-    const key = settings.store.apiKey?.trim();
-    if (!key) throw new StalklyApiError(0, "no_key");
+async function apiFetch<T>(key: string, path: string, params?: Params): Promise<T> {
 
     const url = new URL(`${API_BASE}${path}`);
     if (params) {
@@ -212,7 +208,14 @@ async function apiFetch<T>(path: string, params?: Record<string, string | number
     return res.json();
 }
 
-async function cachedFetch<T>(cacheKey: string, path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+async function cachedFetch<T>(cacheKey: string, path: string, params?: Params): Promise<T> {
+    const key = settings.store.apiKey?.trim();
+    if (!key) throw new StalklyApiError(0, "no_key");
+    if (key !== cacheOwner) {
+        cache.clear();
+        cacheOwner = key;
+    }
+
     const cached = cache.get(cacheKey) as CacheEntry<T> | undefined;
     if (cached && cached.expires > Date.now()) {
         if (cached.error) throw cached.error;
@@ -220,7 +223,7 @@ async function cachedFetch<T>(cacheKey: string, path: string, params?: Record<st
     }
 
     try {
-        const data = await apiFetch<T>(path, params);
+        const data = await apiFetch<T>(key, path, params);
         cache.set(cacheKey, { data, expires: Date.now() + CACHE_TTL_MS });
         return data;
     } catch (e) {
