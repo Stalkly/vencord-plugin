@@ -14,9 +14,9 @@
 
 | Profile overview | Activity patterns |
 | --- | --- |
-| [![Stalkly profile overview showing message totals, voice time, level progress, and hourly activity](images/profile-overview.png)](images/profile-overview.png) | [![Stalkly activity view showing hourly message and voice charts](images/activity-patterns.png)](images/activity-patterns.png) |
+| [![Stalkly profile overview showing message totals, voice time, activity streak, and hourly activity](images/profile-overview.png)](images/profile-overview.png) | [![Stalkly activity view showing hourly message and voice charts](images/activity-patterns.png)](images/activity-patterns.png) |
 
-Captured from the plugin UI using demo data.
+Captured from the plugin UI using real Stalkly profile data.
 
 ## Explore a profile
 
