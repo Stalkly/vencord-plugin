@@ -14,9 +14,9 @@
 
 | Profile overview | Activity patterns |
 | --- | --- |
-| [![Stalkly profile overview showing message totals, voice time, activity streak, and hourly activity](images/profile-overview.png)](images/profile-overview.png) | [![Stalkly activity view showing hourly message and voice charts](images/activity-patterns.png)](images/activity-patterns.png) |
+| [![Stalkly profile overview showing message totals, voice time, activity streak, and hourly activity](images/moment-profile-overview.png)](images/moment-profile-overview.png) | [![Stalkly activity view showing hourly message and voice charts](images/moment-activity-patterns.png)](images/moment-activity-patterns.png) |
 
-Captured from the plugin UI using real Stalkly profile data.
+Profile and activity screenshots for **@m0mt**.
 
 ## Explore a profile
 
