@@ -1,4 +1,4 @@
-<h1 align="center">✦ StalklyProfile</h1>
+<h1 align="center">StalklyProfile</h1>
 
 <p align="center"><strong>Stalkly stats right inside Discord profiles.</strong></p>
 
@@ -9,6 +9,14 @@
 </p>
 
 <p align="center"><a href="#install-on-windows">Install on Windows</a> · <a href="#explore-a-profile">Explore a profile</a> · <a href="#settings">Settings</a></p>
+
+## Screenshots
+
+| Profile overview | Activity patterns |
+| --- | --- |
+| [![Stalkly profile overview showing message totals, voice time, level progress, and hourly activity](images/profile-overview.png)](images/profile-overview.png) | [![Stalkly activity view showing hourly message and voice charts](images/activity-patterns.png)](images/activity-patterns.png) |
+
+Captured from the plugin UI using demo data.
 
 ## Explore a profile
 
