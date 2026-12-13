@@ -1,7 +1,13 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Stalkly and Vencord contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { Button } from "@components/Button";
 import { openUserProfile } from "@utils/discord";
 import { useAwaiter } from "@utils/react";
-import { User } from "@vencord/discord-types";
-import { useState } from "@webpack/common";
+import { Avatar, useState } from "@webpack/common";
 import type { ReactNode } from "react";
 
 import {
@@ -11,9 +17,22 @@ import {
     getDistribution,
     getMessageTab,
     getVoiceTab,
-    StalklyActivityEvent,
+    StalklyRange,
+    StalklyUser
 } from "./api";
-import { asButton, formatDuration, formatEventType, formatRelativeTime, hideOnError } from "./utils";
+import {
+    DataFields,
+    guildDisplayName,
+    ModerationDetails,
+    PresenceDetails,
+    ProfileDetails,
+    RequestProps,
+    ResponseDetails,
+    Section,
+    SectionStatus,
+    ServerDetails
+} from "./ProfileData";
+import { asButton, formatDate, formatDuration, formatEventType, formatRelativeTime, hideOnError } from "./utils";
 
 const EVENT_LABELS: Record<string, string> = {
     VOICE_JOIN: "Joined voice",
@@ -42,37 +61,21 @@ function eventMeta(type: string) {
     };
 }
 
-function Section({ title, extra, children }: { title: string; extra?: ReactNode; children: ReactNode; }) {
-    return (
-        <div className="vc-stalkly-section">
-            <div className="vc-stalkly-section-header">
-                <span className="vc-stalkly-section-title">{title}</span>
-                {extra}
-            </div>
-            {children}
-        </div>
-    );
-}
-
-function SectionStatus({ pending, empty }: { pending: boolean; empty?: boolean; }) {
-    return <span className="vc-stalkly-muted">{pending ? "Loading…" : (empty ? "No data yet" : "Unavailable")}</span>;
-}
-
-/** A titled list: its rows once loaded, otherwise loading / no data / unavailable. */
-function ListSection<T>({ title, pending, failed, items, children }: {
-    title: string; pending: boolean; failed: boolean; items: T[]; children: (item: T) => ReactNode;
+function ListSection<T>({ title, items, children }: {
+    title: string; items: T[]; children: (item: T) => ReactNode;
 }) {
     return (
         <Section title={title}>
-            {pending || failed || items.length === 0
-                ? <SectionStatus pending={pending} empty={!failed} />
-                : <div className="vc-stalkly-table">{items.map(children)}</div>}
+            {items.length > 0
+                ? <div className="vc-stalkly-table">{items.map(children)}</div>
+                : <SectionStatus pending={false} error={null} />}
         </Section>
     );
 }
 
 function RowIcon({ src, name, round }: { src?: string; name: string; round?: boolean; }) {
     const cls = round ? "vc-stalkly-row-icon vc-stalkly-row-icon-round" : "vc-stalkly-row-icon";
+    if (src && round) return <Avatar src={src} size="SIZE_24" aria-hidden />;
     return src
         ? <img src={src} alt={name} className={cls} onError={hideOnError} />
         : <div className={`${cls} vc-stalkly-row-icon-fallback`}>{name.charAt(0)}</div>;
@@ -88,140 +91,165 @@ function RowText({ name, sub }: { name: string; sub: string; }) {
 }
 
 function ChannelRow({ channel, right }: {
-    channel: { name: string; guild_id: string; guild_name: string; guild_icon?: string; }; right: ReactNode;
+    channel: { channel_id: string; name: string; guild_id: string; guild_name: string; guild_icon?: string; }; right: ReactNode;
 }) {
+    const server = guildDisplayName(channel.guild_id, channel.guild_name) ?? channel.guild_id;
     return (
-        <div className="vc-stalkly-table-row">
-            <RowIcon src={cdnGuildIconUrl(channel.guild_id, channel.guild_icon)} name={channel.guild_name} />
-            <RowText name={channel.name} sub={channel.guild_name} />
+        <div className="vc-stalkly-table-row" title={`Channel ID: ${channel.channel_id} · Server ID: ${channel.guild_id}`}>
+            <RowIcon src={cdnGuildIconUrl(channel.guild_id, channel.guild_icon)} name={server} />
+            <RowText name={channel.name || channel.channel_id} sub={server} />
             <div className="vc-stalkly-row-stats">{right}</div>
         </div>
     );
 }
 
-function PersonRow({ userId, avatar, name, guildName, right }: {
-    userId: string; avatar?: string; name: string; guildName: string; right: ReactNode;
+function PersonRow({ userId, avatar, name, handle, guildName, guildId, right }: {
+    userId: string; avatar?: string; name: string; handle: string; guildName: string; guildId: string; right: ReactNode;
 }) {
+    const server = guildDisplayName(guildId, guildName) ?? guildId;
     return (
         <div className="vc-stalkly-table-row vc-stalkly-table-row-clickable" {...asButton(() => openUserProfile(userId))}>
             <RowIcon src={cdnAvatarUrl(userId, avatar)} name={name} round />
-            <RowText name={name} sub={guildName} />
+            <RowText name={name} sub={[handle && `@${handle}`, server].filter(Boolean).join(" · ")} />
             <div className="vc-stalkly-row-stats">{right}</div>
         </div>
     );
 }
 
-function ActivityChart({ msgs, voice, labels }: { msgs: number[]; voice: number[]; labels: string[]; }) {
-    const width = 280;
-    const height = 64;
+const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const hours = Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`);
 
-    const toPoints = (series: number[]) => {
-        const max = Math.max(1, ...series);
-        const step = series.length > 1 ? width / (series.length - 1) : width;
-        return series
-            .map((v, i) => `${(i * step).toFixed(1)},${(height - (v / max) * height).toFixed(1)}`)
-            .join(" ");
-    };
+export function ActivityChart({ title, series, weekly = false, voice = false, countLabel = "messages" }: {
+    title: string; series: number[]; weekly?: boolean; voice?: boolean; countLabel?: string;
+}) {
+    const [selected, setSelected] = useState<number | null>(null);
+    const labels = weekly ? weekdays : hours;
+    const max = Math.max(1, ...series);
+    const peak = series.indexOf(max);
+    const active = selected ?? peak;
+    const formatValue = (value: number) => voice ? formatDuration(value) : `${value.toLocaleString()} ${countLabel}`;
 
     return (
-        <div>
-            <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} className="vc-stalkly-chart-svg">
-                <polyline points={toPoints(voice)} className="vc-stalkly-chart-line vc-stalkly-chart-line-voice" />
-                <polyline points={toPoints(msgs)} className="vc-stalkly-chart-line vc-stalkly-chart-line-msgs" />
-            </svg>
-            <div className="vc-stalkly-chart-axis">
-                <span>{labels[0]}</span>
-                <span>{labels[Math.floor(labels.length / 2)]}</span>
-                <span>{labels[labels.length - 1]}</span>
+        <div className="vc-stalkly-chart">
+            <div className="vc-stalkly-chart-heading">
+                <strong>{title}</strong>
+                <span className="vc-stalkly-muted" aria-live="polite">
+                    {active >= 0 && `${selected == null ? "Peak " : ""}${labels[active]} · ${formatValue(series[active])}`}
+                </span>
+            </div>
+            <div className="vc-stalkly-chart-bars">
+                {series.map((value, index) => (
+                    <button
+                        key={labels[index]}
+                        type="button"
+                        title={`${labels[index]} · ${formatValue(value)}`}
+                        aria-label={`${labels[index]}, ${formatValue(value)}`}
+                        data-highlighted={index === active}
+                        onFocus={() => setSelected(index)}
+                        onClick={() => setSelected(index)}
+                        onMouseEnter={() => setSelected(index)}
+                    >
+                        <span style={{ height: `${value / max * 100}%` }} />
+                    </button>
+                ))}
+            </div>
+            <div className="vc-stalkly-chart-axis" aria-hidden="true">
+                <span>{labels[0]}</span><span>{weekly ? "Thu" : "12:00"}</span><span>{labels.at(-1)}</span>
             </div>
         </div>
     );
 }
 
-const CHART_MODES = {
-    hourly: { label: "Hourly", axis: ["00:00", "12:00", "23:00"] },
-    weekly: { label: "Weekly", axis: ["Mon", "Thu", "Sun"] },
-} as const;
-type ChartMode = keyof typeof CHART_MODES;
-
-function ActivityDistributionSection({ userId }: { userId: string; }) {
-    const [mode, setMode] = useState<ChartMode>("hourly");
-    const [dist, error, pending] = useAwaiter(() => getDistribution(userId), { deps: [userId], fallbackValue: null });
-
-    if (pending || error || !dist) {
-        return (
-            <Section title="Activity Distribution">
-                <SectionStatus pending={pending} />
-            </Section>
-        );
-    }
-
-    const toggle = (
-        <div className="vc-stalkly-chart-toggle">
-            {(Object.keys(CHART_MODES) as ChartMode[]).map(m => (
-                <button
-                    key={m}
-                    className={m === mode ? "vc-stalkly-toggle-btn vc-stalkly-toggle-btn-active" : "vc-stalkly-toggle-btn"}
-                    onClick={() => setMode(m)}
-                >
-                    {CHART_MODES[m].label}
-                </button>
-            ))}
-        </div>
-    );
+function DistributionCharts({ userId, apiKey, days, weekly, hiddenTabs }: RequestProps & {
+    days: number; weekly: boolean; hiddenTabs: string[];
+}) {
+    const [dist, error, pending] = useAwaiter(() => getDistribution(apiKey, userId, days));
+    if (!dist) return <SectionStatus pending={pending} error={error} />;
 
     return (
-        <Section title="Activity Distribution" extra={toggle}>
-            <div className="vc-stalkly-chart-legend">
-                <span className="vc-stalkly-legend-item"><span className="vc-stalkly-legend-dot vc-stalkly-legend-dot-msgs" />Messages</span>
-                <span className="vc-stalkly-legend-item"><span className="vc-stalkly-legend-dot vc-stalkly-legend-dot-voice" />Voice</span>
+        <>
+            <div className="vc-stalkly-charts">
+                {!hiddenTabs.includes("messages") && (
+                    <ActivityChart key={String(weekly)} title="Messages per active day" weekly={weekly}
+                        series={weekly ? dist.msgs_weekly : dist.msgs_hourly} />
+                )}
+                {!hiddenTabs.includes("voice") && (
+                    <ActivityChart key={`voice:${weekly}`} title="Voice time per participant" weekly={weekly}
+                        series={weekly ? dist.voice_weekly : dist.voice_hourly} voice />
+                )}
             </div>
-            <ActivityChart
-                msgs={mode === "hourly" ? dist.msgs_hourly : dist.msgs_weekly}
-                voice={mode === "hourly" ? dist.voice_hourly : dist.voice_weekly}
-                labels={[...CHART_MODES[mode].axis]}
-            />
+            {hiddenTabs.length === 0 && <ResponseDetails data={dist} />}
+        </>
+    );
+}
+
+function ActivityDistributionSection({ userId, apiKey, hiddenTabs }: RequestProps & { hiddenTabs: string[]; }) {
+    const [weekly, setWeekly] = useState(false);
+    const [days, setDays] = useState(30);
+
+    if (hiddenTabs.includes("messages") && hiddenTabs.includes("voice")) {
+        return <Section title="Activity patterns"><span className="vc-stalkly-muted">Message and voice stats are hidden.</span></Section>;
+    }
+
+    return (
+        <Section title="Activity patterns">
+            <div className="vc-stalkly-controls">
+                <div className="vc-stalkly-segmented" role="group" aria-label="Group activity by">
+                    <button type="button" aria-pressed={!weekly} onClick={() => setWeekly(false)}>Hour (UTC)</button>
+                    <button type="button" aria-pressed={weekly} onClick={() => setWeekly(true)}>Weekday (UTC)</button>
+                </div>
+                <select aria-label="Chart date range" value={days} onChange={e => setDays(Number(e.currentTarget.value))}>
+                    <option value={7}>Last 7 days</option>
+                    <option value={30}>Last 30 days</option>
+                    <option value={90}>Last 90 days</option>
+                </select>
+            </div>
+            <DistributionCharts key={days} {...{ userId, apiKey, days, weekly, hiddenTabs }} />
         </Section>
     );
 }
 
-function VoiceSection({ userId }: { userId: string; }) {
-    const [voice, error, pending] = useAwaiter(() => getVoiceTab(userId), { deps: [userId], fallbackValue: null });
-    const failed = !pending && (!!error || !voice);
+function VoiceSection({ userId, apiKey, range }: RequestProps & { range: StalklyRange; }) {
+    const [voice, error, pending] = useAwaiter(() => getVoiceTab(apiKey, userId, range));
+    if (!voice) return <Section title="Voice"><SectionStatus pending={pending} error={error} /></Section>;
 
     return (
         <>
+            <Section title="Voice totals">
+                <DataFields fields={[
+                    ["Sessions in this period", voice.total_sessions?.toLocaleString()],
+                    ["Voice time (all time)", voice.total_seconds == null ? undefined : `${formatDuration(voice.total_seconds)} (${voice.total_seconds.toLocaleString()} seconds)`]
+                ]} />
+            </Section>
             <ListSection
-                title="Voice — Top Channels"
-                pending={pending}
-                failed={failed}
-                items={voice?.top_channels.filter(c => c.sessions > 0 || c.seconds > 0) ?? []}
+                title="Top voice channels"
+                items={voice.top_channels.filter(c => c.sessions > 0 || c.seconds > 0)}
             >
                 {c => (
                     <ChannelRow
                         key={c.channel_id}
                         channel={c}
-                        right={<><span>{c.sessions} sess.</span><span>{formatDuration(c.seconds)}</span></>}
+                        right={<><span>{c.sessions} sessions</span><span>{formatDuration(c.seconds)}</span><span>{Math.round(c.share * 100)}% of joins</span></>}
                     />
                 )}
             </ListSection>
 
             <ListSection
-                title="Voice — Frequent Contacts"
-                pending={pending}
-                failed={failed}
-                items={voice?.contacts.filter(c => c.sessions > 0 || c.total_seconds > 0) ?? []}
+                title="Shared voice time"
+                items={voice.contacts.filter(c => c.sessions > 0 || c.total_seconds > 0)}
             >
                 {c => (
                     <PersonRow
-                        key={c.user_id}
+                        key={`${c.user_id}:${c.guild_id}`}
                         userId={c.user_id}
                         avatar={c.avatar}
                         name={c.name}
+                        handle={c.handle}
                         guildName={c.guild_name}
+                        guildId={c.guild_id}
                         right={
                             <>
-                                <span>{c.sessions} sess.</span>
+                                <span>{c.sessions} sessions · {c.count} shared joins</span>
                                 <span>{formatDuration(c.total_seconds)}</span>
                                 <span className="vc-stalkly-row-sub">avg {formatDuration(c.avg_seconds)}</span>
                             </>
@@ -229,21 +257,20 @@ function VoiceSection({ userId }: { userId: string; }) {
                     />
                 )}
             </ListSection>
+            <ResponseDetails data={voice} />
         </>
     );
 }
 
-function MessagesSection({ userId }: { userId: string; }) {
-    const [msgs, error, pending] = useAwaiter(() => getMessageTab(userId), { deps: [userId], fallbackValue: null });
-    const failed = !pending && (!!error || !msgs);
+function MessagesSection({ userId, apiKey, range }: RequestProps & { range: StalklyRange; }) {
+    const [msgs, error, pending] = useAwaiter(() => getMessageTab(apiKey, userId, range));
+    if (!msgs) return <Section title="Messages"><SectionStatus pending={pending} error={error} /></Section>;
 
     return (
         <>
             <ListSection
-                title="Messages — Top Channels"
-                pending={pending}
-                failed={failed}
-                items={msgs?.top_channels.filter(c => c.count > 0) ?? []}
+                title="Top message channels"
+                items={msgs.top_channels.filter(c => c.count > 0)}
             >
                 {c => (
                     <ChannelRow
@@ -255,89 +282,175 @@ function MessagesSection({ userId }: { userId: string; }) {
             </ListSection>
 
             <ListSection
-                title="Messages — Reply Contacts"
-                pending={pending}
-                failed={failed}
-                items={msgs?.contacts.filter(c => c.count > 0) ?? []}
+                title="Most replied to"
+                items={msgs.contacts.filter(c => c.count > 0)}
             >
                 {c => (
                     <PersonRow
-                        key={c.user_id}
+                        key={`${c.user_id}:${c.guild_id}`}
                         userId={c.user_id}
                         avatar={c.avatar}
                         name={c.name}
+                        handle={c.handle}
                         guildName={c.guild_name}
+                        guildId={c.guild_id}
                         right={<span>{c.count} replies</span>}
                     />
                 )}
             </ListSection>
+            <ResponseDetails data={msgs} />
         </>
     );
 }
 
-function LastSeenWidget({ event }: { event: StalklyActivityEvent; }) {
-    const meta = eventMeta(event.type);
+function ActivityFeed({ userId, apiKey, from, to, profile }: RequestProps & {
+    from: string; to: string; profile: StalklyUser;
+}) {
+    const [page, error, pending] = useAwaiter(() => getActivityFeed(apiKey, userId, from, to));
+    if (!page?.events.length) return <SectionStatus pending={pending} error={error} />;
+
     return (
-        <Section title="Last Seen">
-            <div className="vc-stalkly-lastseen">
-                <RowIcon name={event.guild_name ?? "?"} />
-                <RowText name={event.guild_name ?? meta.label} sub={event.channel_name ?? meta.label} />
-                <div className="vc-stalkly-row-stats">
-                    <span>{formatRelativeTime(event.timestamp)}</span>
-                    {typeof event.voice_count === "number" && (
-                        <span className="vc-stalkly-row-sub">{event.voice_count} people</span>
-                    )}
-                </div>
+        <>
+            <p className="vc-stalkly-muted">{page.count ?? page.events.length} recent events</p>
+            <div className="vc-stalkly-timeline">
+                {page.events.map(event => {
+                    const meta = eventMeta(event.type);
+                    const knownGuild = profile.guilds.find(guild => guild.id === event.guild_id);
+                    const server = guildDisplayName(event.guild_id, event.guild_name || knownGuild?.name);
+                    return (
+                        <details className="vc-stalkly-record" key={event.id}>
+                            <summary className="vc-stalkly-event-heading">
+                                <span className={`vc-stalkly-timeline-dot ${meta.className}`} />
+                                <span className="vc-stalkly-row-info">
+                                    <span className="vc-stalkly-row-name">{meta.label}</span>
+                                    <span className="vc-stalkly-row-sub">
+                                        {[server, event.channel_name, event.activity?.name].filter(Boolean).join(" · ")}
+                                    </span>
+                                </span>
+                                <time className="vc-stalkly-row-sub" dateTime={event.timestamp} title={formatDate(event.timestamp)}>
+                                    {formatRelativeTime(event.timestamp)}
+                                </time>
+                            </summary>
+                            <DataFields fields={[
+                                ["Timestamp", formatDate(event.timestamp)],
+                                ["Server", server],
+                                ["Server ID", event.guild_id],
+                                ["Channel", event.channel_name],
+                                ["Channel ID", event.channel_id],
+                                ["Previous channel", event.from_channel_name],
+                                ["Previous channel ID", event.from_channel_id],
+                                ["Duration", event.duration_seconds == null ? undefined : `${formatDuration(event.duration_seconds)} (${event.duration_seconds.toLocaleString()} seconds)`],
+                                ["People in voice", event.voice_count ?? event.voice_members?.length],
+                                ["Message ID", event.message_id],
+                                ["Replied to", event.reply?.author_name],
+                                ["Reply author ID", event.reply?.author_id],
+                                ["Devices", event.client_status],
+                                ["Activity", event.activity?.name],
+                                ["Details", event.activity?.details],
+                                ["State", event.activity?.state],
+                                ["Started", formatDate(event.activity?.started_at)],
+                                ["Ended", formatDate(event.activity?.ended_at)]
+                            ]} />
+                            <ResponseDetails data={event} />
+                        </details>
+                    );
+                })}
             </div>
+            <ResponseDetails data={page} />
+        </>
+    );
+}
+
+function ActivityFeedSection({ userId, apiKey, profile }: RequestProps & { profile: StalklyUser; }) {
+    const [dates, setDates] = useState({ from: "", to: "" });
+
+    return (
+        <Section title="Recent activity">
+            <form className="vc-stalkly-controls vc-stalkly-date-range" onSubmit={event => {
+                event.preventDefault();
+                const form = new FormData(event.currentTarget);
+                setDates({ from: String(form.get("from") ?? ""), to: String(form.get("to") ?? "") });
+            }}>
+                <label>From (UTC) <input type="date" name="from" /></label>
+                <label>To (UTC) <input type="date" name="to" /></label>
+                <button className="vc-stalkly-action" type="submit">Apply dates</button>
+            </form>
+            <ActivityFeed key={`${dates.from}:${dates.to}`} {...{ userId, apiKey, profile }} {...dates} />
         </Section>
     );
 }
 
-function ActivityFeedSection({ userId }: { userId: string; }) {
-    const [page, error, pending] = useAwaiter(() => getActivityFeed(userId, 20), { deps: [userId], fallbackValue: null });
-    const failed = !pending && (!!error || !page);
-    const events = page?.events ?? [];
-    const status = pending || failed || events.length === 0
-        ? <SectionStatus pending={pending} empty={!failed} />
-        : null;
+const views = [
+    ["overview", "Overview"],
+    ["servers", "Servers"],
+    ["activity", "Activity"],
+    ["interactions", "Interactions"],
+    ["punishments", "Moderation"]
+] as const;
 
+const activityViews = [["patterns", "Patterns"], ["recent", "Timeline"], ["presence", "Presence"]] as const;
+const interactionViews = [["messages", "Messages"], ["voice", "Voice"]] as const;
+
+function ViewSelector<T extends string>({ items, value, onChange, label, main }: {
+    items: ReadonlyArray<readonly [T, string]>;
+    value: T;
+    onChange: (value: T) => void;
+    label: string;
+    main?: boolean;
+}) {
     return (
-        <>
-            {status ? <Section title="Last Seen">{status}</Section> : <LastSeenWidget event={events[0]} />}
-
-            <Section title="Recent Activity">
-                {status ?? (
-                    <div className="vc-stalkly-timeline">
-                        {events.map(evt => {
-                            const meta = eventMeta(evt.type);
-                            return (
-                                <div className="vc-stalkly-timeline-row" key={evt.id}>
-                                    <span className={`vc-stalkly-timeline-dot ${meta.className}`} />
-                                    <div className="vc-stalkly-row-info">
-                                        <span className="vc-stalkly-row-name">{meta.label}</span>
-                                        <span className="vc-stalkly-row-sub">
-                                            {[evt.guild_name, evt.channel_name].filter(Boolean).join(" · ")}
-                                            {evt.duration_seconds ? ` · ${formatDuration(evt.duration_seconds)}` : ""}
-                                        </span>
-                                    </div>
-                                    <span className="vc-stalkly-row-sub">{formatRelativeTime(evt.timestamp)}</span>
-                                </div>
-                            );
-                        })}
-                    </div>
-                )}
-            </Section>
-        </>
+        <div className={main ? "vc-stalkly-segmented vc-stalkly-main-nav" : "vc-stalkly-segmented"} role="group" aria-label={label}>
+            {items.map(([id, text]) => (
+                <Button type="button" key={id} variant="none" size="xs" aria-pressed={value === id} onClick={() => onChange(id)}>
+                    {text}
+                </Button>
+            ))}
+        </div>
     );
 }
 
-export default function StalklyDetailSections({ user }: { user: User; }) {
+export default function StalklyDetailSections({ profile, apiKey, overview, hideProfile }: {
+    profile: StalklyUser; apiKey: string; overview: ReactNode; hideProfile: (hidden: true) => void;
+}) {
+    const [view, setView] = useState<typeof views[number][0]>("overview");
+    const [activityView, setActivityView] = useState<typeof activityViews[number][0]>("patterns");
+    const [interactionView, setInteractionView] = useState<typeof interactionViews[number][0]>("messages");
+    const [range, setRange] = useState<StalklyRange>("all");
+    const request = { userId: profile.id, apiKey };
+    const active = view === "activity" ? activityView : view === "interactions" ? interactionView : view;
+    const hidden = profile.hidden_tabs.includes(active === "recent" ? "activity" : active);
+
     return (
         <>
-            <ActivityFeedSection userId={user.id} />
-            <ActivityDistributionSection userId={user.id} />
-            <VoiceSection userId={user.id} />
-            <MessagesSection userId={user.id} />
+            <ViewSelector items={views} value={view} onChange={setView} label="Stalkly sections" main />
+            {view === "activity" && <ViewSelector items={activityViews} value={activityView} onChange={setActivityView} label="Activity views" />}
+            {view === "interactions" && (
+                <div className="vc-stalkly-controls">
+                    <ViewSelector items={interactionViews} value={interactionView} onChange={setInteractionView} label="Interaction views" />
+                    {!hidden && (
+                        <select aria-label="Activity range" value={range} onChange={e => setRange(e.currentTarget.value as StalklyRange)}>
+                            <option value="day">Last day</option>
+                            <option value="week">Last week</option>
+                            <option value="month">Last month</option>
+                            <option value="all">All time</option>
+                        </select>
+                    )}
+                </div>
+            )}
+            <div className="vc-stalkly-view">
+                {hidden ? <div className="vc-stalkly-section vc-stalkly-muted">This member has hidden this section.</div> : (
+                    <>
+                        {active === "overview" && <>{overview}<ProfileDetails profile={profile} /></>}
+                        {active === "servers" && <ServerDetails profile={profile} />}
+                        {active === "patterns" && <ActivityDistributionSection {...request} hiddenTabs={profile.hidden_tabs} />}
+                        {active === "presence" && <PresenceDetails {...request} hideProfile={hideProfile} />}
+                        {active === "recent" && <ActivityFeedSection {...request} profile={profile} />}
+                        {active === "voice" && <VoiceSection key={range} {...request} range={range} />}
+                        {active === "messages" && <MessagesSection key={range} {...request} range={range} />}
+                        {active === "punishments" && <ModerationDetails {...request} />}
+                    </>
+                )}
+            </div>
         </>
     );
 }

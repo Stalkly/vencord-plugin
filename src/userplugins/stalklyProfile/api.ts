@@ -1,6 +1,10 @@
-import { settings } from "./settings";
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Stalkly and Vencord contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 
-export const STALKLY_ORIGIN = "https://stalkly.me";
+export const STALKLY_ORIGIN = "https://stalkly.app";
 const API_BASE = `${STALKLY_ORIGIN}/api/public/v1`;
 const CACHE_TTL_MS = 60_000;
 
@@ -8,7 +12,7 @@ export type StalklyRange = "day" | "week" | "month" | "all";
 
 export interface StalklyBadge {
     id: string;
-    icon: string;
+    icon?: string;
     description: string;
 }
 
@@ -16,7 +20,7 @@ export interface StalklyGuildStats {
     id: string;
     name: string;
     icon_url?: string;
-    members: number;
+    members?: number;
     nick?: string;
     messages: number;
     voice_seconds: number;
@@ -41,7 +45,7 @@ export interface StalklyUser {
     id: string;
     name: string;
     handle: string;
-    profile_url: string;
+    profile_url?: string;
     avatar_url?: string;
     banner_url?: string;
     accent_color?: number;
@@ -54,9 +58,9 @@ export interface StalklyUser {
     connections?: { type: string; name: string; url?: string; verified: boolean; }[];
     bio?: string;
     pronouns?: string;
-    created_at: string;
-    first_seen: string;
-    last_seen: string;
+    created_at?: string | null;
+    first_seen?: string | null;
+    last_seen: string | null;
     stats: StalklyStats;
     guild_count: number;
     guilds: StalklyGuildStats[];
@@ -136,6 +140,20 @@ export interface StalklyActivityEvent {
     channel_name?: string;
     duration_seconds?: number;
     voice_count?: number;
+    voice_members?: unknown[];
+    message_id?: string;
+    reply?: { author_id?: string; author_name?: string; author_avatar?: string; };
+    client_status?: string;
+    from_channel_id?: string;
+    from_channel_name?: string;
+    activity?: {
+        name: string;
+        details?: string;
+        state?: string;
+        url?: string;
+        started_at: string;
+        ended_at?: string;
+    };
 }
 
 export interface StalklyActivityPage {
@@ -154,26 +172,84 @@ export interface StalklyDistribution {
     voice_weekly: number[];
 }
 
+export interface StalklyPresence {
+    user_id: string;
+    name: string;
+    avatar_url: string;
+    status: string;
+    online: boolean;
+    devices: Record<string, string>;
+    activities: {
+        type: number;
+        name: string;
+        details?: string;
+        state?: string;
+        large_image_url?: string;
+        large_text?: string;
+        start?: number;
+        end?: number;
+    }[];
+    spotify: {
+        song: string;
+        artist: string;
+        album?: string;
+        album_art_url?: string;
+        start?: number;
+        end?: number;
+    } | null;
+}
+
+interface StalklyPresenceSnapshot extends StalklyPresence {
+    stream_url?: string;
+    stream_expires_at?: string;
+}
+
+interface StalklyPunishmentPage {
+    user_id?: string;
+    total: number;
+    count: number;
+    limit: number;
+    offset: number;
+    punishments: {
+        id: number;
+        guild_id: string;
+        guild_name?: string;
+        user_id: string;
+        type: string;
+        reason?: string;
+        moderator_id?: string;
+        moderator_name?: string;
+        created_at: string;
+        expires_at?: string;
+        expired?: boolean;
+        source: "gateway" | "api";
+        issuer_user_id?: string;
+        external_id?: string;
+    }[];
+}
+
 export class StalklyApiError extends Error {
-    constructor(public status: number, public code?: string) {
+    constructor(public status: number, public code?: string, public retryAt?: number) {
         super(code ?? `HTTP ${status}`);
         this.name = "StalklyApiError";
     }
 }
 
-interface CacheEntry<T> {
-    expires: number;
-    data?: T;
-    error?: StalklyApiError;
+export interface StalklyKeyInfo {
+    tier: "free" | "premium" | "partner" | "admin";
+    usage: { minute_remaining: number | null; day_remaining: number | null; };
 }
 
-const cache = new Map<string, CacheEntry<unknown>>();
-/** The API key the cached answers belong to; a new key must not see the old key's results or errors. */
-let cacheOwner = "";
+function createSession(key: string) {
+    return {
+        key,
+        cache: new Map<string, { expires: number; request: Promise<unknown>; }>(),
+        cooldown: undefined as StalklyApiError | undefined
+    };
+}
 
-type Params = Record<string, string | number | undefined>;
+let session = createSession("");
 
-/** Discord CDN image for a user avatar or guild icon hash; animated hashes start with "a_". */
 function cdnUrl(kind: "avatars" | "icons", id: string, hash: string | undefined, size: number): string | undefined {
     if (!hash) return undefined;
     const ext = hash.startsWith("a_") ? "gif" : "png";
@@ -183,17 +259,13 @@ function cdnUrl(kind: "avatars" | "icons", id: string, hash: string | undefined,
 export const cdnAvatarUrl = (userId: string, hash?: string) => cdnUrl("avatars", userId, hash, 64);
 export const cdnGuildIconUrl = (guildId: string, hash?: string) => cdnUrl("icons", guildId, hash, 32);
 
-async function apiFetch<T>(key: string, path: string, params?: Params): Promise<T> {
-
-    const url = new URL(`${API_BASE}${path}`);
-    if (params) {
-        for (const [k, v] of Object.entries(params)) {
-            if (v !== undefined) url.searchParams.set(k, String(v));
-        }
-    }
-
+async function apiFetch<T>(current: typeof session, url: URL): Promise<T> {
     const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${key}` }
+        headers: { Authorization: `Bearer ${current.key}` },
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        signal: AbortSignal.timeout(12_000)
     });
 
     if (!res.ok) {
@@ -202,54 +274,94 @@ async function apiFetch<T>(key: string, path: string, params?: Params): Promise<
             const body = await res.json();
             code = body?.reason ?? body?.code;
         } catch { }
-        throw new StalklyApiError(res.status, code);
+        const retryAfter = res.headers.get("Retry-After");
+        const retryAt = retryAfter && /^\d+$/.test(retryAfter)
+            ? Date.now() + Number(retryAfter) * 1000
+            : undefined;
+        const error = new StalklyApiError(res.status, code, retryAt);
+        if ((res.status === 429 || res.status === 503) && (retryAt ?? 0) > (current.cooldown?.retryAt ?? 0)) {
+            current.cooldown = error;
+        }
+        throw error;
     }
 
     return res.json();
 }
 
-async function cachedFetch<T>(cacheKey: string, path: string, params?: Params): Promise<T> {
-    const key = settings.store.apiKey?.trim();
-    if (!key) throw new StalklyApiError(0, "no_key");
-    if (key !== cacheOwner) {
-        cache.clear();
-        cacheOwner = key;
+async function cachedFetch<T>(
+    key: string,
+    path: string,
+    params?: Record<string, string | null>
+): Promise<T> {
+    if (key !== session.key) session = createSession(key);
+    if (!key) throw new StalklyApiError(0, "missing_key");
+
+    const current = session;
+    const { cache } = current;
+    const url = new URL(`${API_BASE}${path}`);
+    for (const [name, value] of Object.entries(params ?? {})) {
+        if (value != null) url.searchParams.set(name, value);
     }
 
-    const cached = cache.get(cacheKey) as CacheEntry<T> | undefined;
-    if (cached && cached.expires > Date.now()) {
-        if (cached.error) throw cached.error;
-        return cached.data!;
+    const cacheKey = url.href;
+    const now = Date.now();
+    for (const [entryKey, entry] of cache) {
+        if (entry.expires <= now) cache.delete(entryKey);
     }
+    const cached = cache.get(cacheKey);
+    if (cached) return cached.request as Promise<T>;
+    if ((current.cooldown?.retryAt ?? 0) > now) throw current.cooldown;
 
-    try {
-        const data = await apiFetch<T>(key, path, params);
-        cache.set(cacheKey, { data, expires: Date.now() + CACHE_TTL_MS });
-        return data;
-    } catch (e) {
-        if (e instanceof StalklyApiError) {
-            cache.set(cacheKey, { error: e, expires: Date.now() + CACHE_TTL_MS });
+    const request = apiFetch<T>(current, url).then(data => {
+        if (path === "/me" || path.endsWith("/presence")) {
+            cache.delete(cacheKey);
+        } else {
+            cache.set(cacheKey, { request, expires: Date.now() + CACHE_TTL_MS });
         }
-        throw e;
-    }
+        return data;
+    }, error => {
+        cache.delete(cacheKey);
+        if (error instanceof StalklyApiError && [403, 404].includes(error.status)) {
+            cache.set(cacheKey, { request, expires: Date.now() + CACHE_TTL_MS });
+        }
+        throw error;
+    });
+    cache.set(cacheKey, { request, expires: Infinity });
+    return request;
 }
 
-export function getStalklyProfile(userId: string, guildId: string | null): Promise<StalklyUser> {
-    return cachedFetch(`user:${userId}:${guildId ?? ""}`, `/users/${userId}`, { guild: guildId ?? undefined });
+export function getKeyInfo(key: string) {
+    return cachedFetch<StalklyKeyInfo>(key, "/me");
 }
 
-export function getVoiceTab(userId: string, range: StalklyRange = "all", rows = 5): Promise<StalklyVoiceTab> {
-    return cachedFetch(`voice:${userId}:${range}:${rows}`, `/users/${userId}/voice`, { range, rows });
+export function clearStalklySession() {
+    session = createSession("");
 }
 
-export function getMessageTab(userId: string, range: StalklyRange = "all", rows = 5): Promise<StalklyMessageTab> {
-    return cachedFetch(`messages:${userId}:${range}:${rows}`, `/users/${userId}/messages`, { range, rows });
+export function getStalklyProfile(key: string, userId: string, guildId: string | null) {
+    return cachedFetch<StalklyUser>(key, `/users/${userId}`, { guild: guildId });
 }
 
-export function getActivityFeed(userId: string, limit?: number): Promise<StalklyActivityPage> {
-    return cachedFetch(`activity:${userId}:${limit ?? ""}`, `/users/${userId}/activity`, { limit });
+export function getVoiceTab(key: string, userId: string, range: StalklyRange) {
+    return cachedFetch<StalklyVoiceTab>(key, `/users/${userId}/voice`, { range, rows: "25" });
 }
 
-export function getDistribution(userId: string, days = 30): Promise<StalklyDistribution> {
-    return cachedFetch(`distribution:${userId}:${days}`, `/users/${userId}/distribution`, { days });
+export function getMessageTab(key: string, userId: string, range: StalklyRange) {
+    return cachedFetch<StalklyMessageTab>(key, `/users/${userId}/messages`, { range, rows: "25" });
+}
+
+export function getActivityFeed(key: string, userId: string, from: string, to: string) {
+    return cachedFetch<StalklyActivityPage>(key, `/users/${userId}/activity`, { from: from || null, to: to || null });
+}
+
+export function getDistribution(key: string, userId: string, days: number) {
+    return cachedFetch<StalklyDistribution>(key, `/users/${userId}/distribution`, { days: String(days) });
+}
+
+export function getPresence(key: string, userId: string) {
+    return cachedFetch<StalklyPresenceSnapshot>(key, `/users/${userId}/presence`);
+}
+
+export function getPunishments(key: string, userId: string, offset: number) {
+    return cachedFetch<StalklyPunishmentPage>(key, `/users/${userId}/punishments`, { offset: String(offset) });
 }

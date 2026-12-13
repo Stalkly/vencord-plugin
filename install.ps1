@@ -8,7 +8,7 @@
 # Prerequisites (these are Vencord's own requirements, not this script's):
 #   - git      https://git-scm.com/downloads
 #   - Node.js  https://nodejs.org (LTS)
-#   - pnpm     run: npm install -g pnpm
+#   - pnpm     https://pnpm.io/installation
 
 param(
     [string]$VencordDir = "$env:USERPROFILE\Desktop\Vencord",
@@ -53,7 +53,7 @@ function Select-Branch {
 
 Require-Command git "Install from https://git-scm.com/downloads"
 Require-Command node "Install the LTS build from https://nodejs.org"
-Require-Command pnpm "Run: npm install -g pnpm"
+Require-Command pnpm "Install from https://pnpm.io/installation"
 
 if (-not $Branch) {
     $Branch = Select-Branch
@@ -71,29 +71,42 @@ if (-not (Test-Path $VencordDir)) {
     git clone https://github.com/Vendicated/Vencord.git $VencordDir
 } else {
     Write-Host "Vencord already present at $VencordDir, pulling latest..." -ForegroundColor Cyan
-    git -C $VencordDir pull
+    git -C $VencordDir pull --ff-only
+}
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not fetch Vencord. See the Git output above."
 }
 
 $Dest = Join-Path $VencordDir "src\userplugins\stalklyProfile"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 Copy-Item -Path (Join-Path $PluginSrc "*") -Destination $Dest -Recurse -Force
+$LegacySettings = Join-Path $Dest "settings.ts"
+if (Test-Path -LiteralPath $LegacySettings -PathType Leaf) {
+    Remove-Item -LiteralPath $LegacySettings
+}
 
-Set-Location $VencordDir
+Push-Location -LiteralPath $VencordDir
+try {
+    Write-Host "Installing dependencies..." -ForegroundColor Cyan
+    pnpm install --frozen-lockfile
+    if ($LASTEXITCODE -ne 0) { throw "Could not install Vencord dependencies." }
 
-Write-Host "Installing dependencies..." -ForegroundColor Cyan
-pnpm install
+    Write-Host "Building..." -ForegroundColor Cyan
+    pnpm build --dev
+    if ($LASTEXITCODE -ne 0) { throw "Could not build Vencord." }
 
-Write-Host "Building..." -ForegroundColor Cyan
-pnpm build
-
-Write-Host "Patching Discord ($Branch)..." -ForegroundColor Cyan
-node scripts/runInstaller.mjs -- -install -branch $Branch
+    Write-Host "Patching Discord ($Branch)..." -ForegroundColor Cyan
+    node scripts/runInstaller.mjs -- -install -branch $Branch
+    if ($LASTEXITCODE -ne 0) { throw "Could not run the Vencord installer." }
+} finally {
+    Pop-Location
+}
 
 Write-Host ""
 Write-Host "Done." -ForegroundColor Green
 Write-Host "1. Quit Discord completely (system tray, not just close the window) and reopen it." -ForegroundColor Green
 Write-Host "2. Settings > Vencord > Plugins > StalklyProfile > enable it." -ForegroundColor Green
-Write-Host "3. Paste your own API key (get one at https://stalkly.me/dashboard/api) into its apiKey setting." -ForegroundColor Green
+Write-Host "3. Paste your own API key (get one at https://stalkly.app/dashboard/api) into its apiKey setting." -ForegroundColor Green
 Write-Host ""
-Write-Host "To update later: re-run this script (e.g. '.\install.ps1 -Branch $Branch' to skip the menu)," -ForegroundColor Green
-Write-Host "or just edit files in $Dest and run 'pnpm build' inside $VencordDir." -ForegroundColor Green
+Write-Host "To update later: run 'git pull --ff-only' in the plugin repository and re-run this script." -ForegroundColor Green
+Write-Host "For local edits in $Dest, run 'pnpm build --dev' inside $VencordDir." -ForegroundColor Green

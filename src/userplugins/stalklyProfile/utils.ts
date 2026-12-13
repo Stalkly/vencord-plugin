@@ -1,12 +1,21 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Stalkly and Vencord contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import { showNotification } from "@api/Notifications";
 import type { KeyboardEvent, SyntheticEvent } from "react";
 
-import { STALKLY_ORIGIN } from "./api";
+import { STALKLY_ORIGIN, StalklyApiError } from "./api";
 
-let cspRequestInFlight: Promise<void> | null = null;
+let cspRequestInFlight: Promise<string | undefined> | null = null;
+let connectionRequiresRestart = false;
+const restartMessage = "Restart Discord to finish connecting to stalkly.app.";
 
-export function ensureStalklyCspAllowed(): Promise<void> {
-    if (!IS_DISCORD_DESKTOP && !IS_VESKTOP) return Promise.resolve();
+export function ensureStalklyCspAllowed(): Promise<string | undefined> {
+    if (IS_WEB) return Promise.resolve(undefined);
+    if (connectionRequiresRestart) return Promise.resolve(restartMessage);
 
     return cspRequestInFlight ??= (async () => {
         try {
@@ -15,15 +24,54 @@ export function ensureStalklyCspAllowed(): Promise<void> {
 
             const result = await VencordNative.csp.requestAddOverride(STALKLY_ORIGIN, ["connect-src"], "StalklyProfile");
             if (result === "ok") {
+                connectionRequiresRestart = true;
                 showNotification({
                     title: "StalklyProfile",
-                    body: "stalkly.me was allowed. Restart Discord for stats to start loading.",
+                    body: restartMessage
                 });
+                return restartMessage;
             }
+            return "Vencord needs permission to connect to stalkly.app.";
+        } catch (error) {
+            console.warn("[StalklyProfile] Could not configure the connection to stalkly.app", error);
+            return "Vencord could not configure permissions for stalkly.app.";
         } finally {
             cspRequestInFlight = null;
         }
     })();
+}
+
+export function errorMessage(error: unknown) {
+    if (!(error instanceof StalklyApiError)) return "Could not reach Stalkly. Check your connection and try again.";
+
+    switch (error.code) {
+        case "missing_key": return "Add a Stalkly API key in the plugin settings.";
+        case "invalid_key": return "Stalkly could not verify this API key.";
+        case "key_disabled": return "This API key is disabled.";
+        case "account_suspended": return "The Stalkly account for this key is suspended.";
+        case "own_account_only": return "A Free key can only open its own Stalkly profile.";
+        case "profile_hidden": return "This member has hidden their Stalkly profile.";
+        case "tab_hidden": return "This member has hidden this section.";
+        case "partner_only": return "Use a Partner API key to view moderation records.";
+    }
+    if (error.status === 404) return "Stalkly has no profile for this member.";
+    if (error.status === 429 || error.status === 503) {
+        const reason = error.status === 429 ? "Stalkly request limit reached." : "Stalkly is temporarily unavailable.";
+        return error.retryAt ? `${reason} Try again after ${new Date(error.retryAt).toLocaleTimeString()}.` : reason;
+    }
+    return "Could not load Stalkly data.";
+}
+
+export function formatDate(value?: string | number | null) {
+    if (value == null) return;
+    const date = new Date(value);
+    if (Number.isFinite(date.getTime())) return date.toLocaleString();
+}
+
+export function openStalklyLink(url: string) {
+    if (!URL.canParse(url)) return;
+    const target = new URL(url);
+    if (target.origin === STALKLY_ORIGIN) void VencordNative.native.openExternal(target.href);
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -58,7 +106,6 @@ export function formatDuration(totalSeconds: number): string {
     return `${seconds}s`;
 }
 
-/** Props for a non-button element that acts as one: clickable, focusable and opened with Enter or Space. */
 export function asButton(onActivate: () => void) {
     return {
         role: "button",

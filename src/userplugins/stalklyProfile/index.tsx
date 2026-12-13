@@ -1,142 +1,235 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Stalkly and Vencord contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
 import "./style.css";
 
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
+import { ClockIcon, EyeIcon, Microphone, NotesIcon, OpenExternalIcon, OwnerCrownIcon, RightArrow, StarOutlined, UpArrowIcon } from "@components/Icons";
+import { openPluginModal } from "@components/settings/tabs/plugins/PluginModal";
 import { useAwaiter } from "@utils/react";
 import definePlugin from "@utils/types";
 import { User } from "@vencord/discord-types";
-import { SelectedGuildStore } from "@webpack/common";
+import { Menu, Modal, openModal, SelectedGuildStore, Tooltip, useState, useStateFromStores } from "@webpack/common";
 
-import { getStalklyProfile, StalklyApiError } from "./api";
-import StalklyDetailSections from "./DetailedTab";
-import { settings } from "./settings";
-import { asButton, ensureStalklyCspAllowed, formatRelativeTime, hideOnError } from "./utils";
+import { clearStalklySession, getStalklyProfile, StalklyBadge, StalklyUser } from "./api";
+import StalklyDetailSections, { ActivityChart } from "./DetailedTab";
+import { guildDisplayName } from "./ProfileData";
+import { ConnectionSettings, settings } from "./settings";
+import { ensureStalklyCspAllowed, errorMessage, formatEventType, hideOnError, openStalklyLink } from "./utils";
 
-/** Section lists that already have the Stalkly tab; Discord may run the patched code more than once per list. */
-const patchedSections = new WeakSet<object>();
+type LauncherVariant = "popout" | "sidebar";
+type ProfileUser = Pick<User, "id" | "bot">;
 
-type CardVariant = "popout" | "sidebar" | "tab";
-
-/** What the card says for an API error; `null` hides the card (the user has no Stalkly profile). */
-function errorMessage(error: unknown): string | null {
-    if (!(error instanceof StalklyApiError)) return "Stalkly: couldn't load stats";
-    if (error.status === 404) return null;
-    if (error.status === 403 && error.code === "profile_hidden") return "Stalkly profile is hidden";
-    const known: Record<number, string> = { 401: "invalid API key", 429: "rate limited", 503: "under maintenance" };
-    return `Stalkly: ${known[error.status] ?? "couldn't load stats"}`;
+function openStalklyModal(user: ProfileUser) {
+    openModal(props => (
+        <Modal {...props} size="lg" title="Stalkly profile">
+            <SafeStalklyPanel user={user} />
+        </Modal>
+    ));
 }
 
-function StalklyCard({ user, variant = "popout" }: { user: User; variant?: CardVariant; }) {
-    const apiKey = settings.store.apiKey?.trim();
-    const guildId = settings.store.scopeToGuild ? SelectedGuildStore.getGuildId() : null;
-
-    const [profile, error, pending] = useAwaiter(
-        () => getStalklyProfile(user.id, guildId),
-        { deps: [user.id, guildId, apiKey], fallbackValue: null }
-    );
-
-    const cardCls = variant === "popout" ? "vc-stalkly-card" : `vc-stalkly-card vc-stalkly-card--${variant}`;
-
-    if (!apiKey) return null;
-    if (pending) return <div className={`${cardCls} vc-stalkly-loading`}>Stalkly</div>;
-
-    if (error) {
-        const message = errorMessage(error);
-        return message && <div className={`${cardCls} vc-stalkly-muted`}>{message}</div>;
-    }
-
-    if (!profile) return null;
-
-    const { stats } = profile;
-    const statsHidden = profile.hidden_tabs.includes("stats");
-    const isGuildScoped = profile.scope.type === "guild";
-    const trackedGuilds = profile.guilds.filter(g => g.messages > 0 || g.voice_seconds > 0);
-    const deviceEntries = profile.devices ? Object.entries(profile.devices) : [];
+function ProfileBadge({ badge }: { badge: StalklyBadge; }) {
+    const [brokenIcon, setBrokenIcon] = useState(false);
+    const name = badge.description || formatEventType(badge.id);
 
     return (
-        <div className={cardCls}>
-            <div className="vc-stalkly-header" {...asButton(() => VencordNative.native.openExternal(profile.profile_url))}>
-                <span className="vc-stalkly-title">Stalkly</span>
-                {profile.status && <span className={`vc-stalkly-dot vc-stalkly-dot-${profile.status}`} />}
-            </div>
-
-            <div className="vc-stalkly-activity-row">
-                <span className="vc-stalkly-activity-value" title={new Date(profile.last_seen).toLocaleString()}>
-                    Last seen {formatRelativeTime(profile.last_seen)}
+        <Tooltip text={name}>
+            {props => (
+                <span {...props} className="vc-stalkly-header-badge" role="img" aria-label={name} tabIndex={0}>
+                    {badge.icon && !brokenIcon
+                        ? <img src={badge.icon} width={18} height={18} alt="" onError={() => setBrokenIcon(true)} />
+                        : <StarOutlined aria-hidden="true" />}
                 </span>
-                {deviceEntries.length > 0 && (
-                    <span className="vc-stalkly-activity-devices">
-                        {deviceEntries.map(([device, status]) => `${device}: ${status}`).join(" · ")}
-                    </span>
+            )}
+        </Tooltip>
+    );
+}
+
+function ProfileHeader({ profile }: { profile: StalklyUser; }) {
+    const { showBadges } = settings.use(["showBadges"]);
+    const { profile_url: profileUrl } = profile;
+    const hasBadges = showBadges && profile.badges.length > 0;
+    const scopedGuild = profile.guilds.find(guild => guild.id === profile.scope.guild_id);
+    const scopeLabel = profile.scope.type === "guild"
+        ? guildDisplayName(profile.scope.guild_id, scopedGuild?.name) ?? "Current server"
+        : "All tracked servers";
+    const profileContext = [scopeLabel, scopedGuild?.nick && `Nickname: ${scopedGuild.nick}`].filter(Boolean).join(" · ");
+    return (
+        <header className="vc-stalkly-card vc-stalkly-header">
+            {profile.banner_url && <img className="vc-stalkly-cover" src={profile.banner_url} alt="" onError={hideOnError} />}
+            {profile.avatar_url && (
+                <span className="vc-stalkly-avatar-wrap">
+                    <img className="vc-stalkly-avatar" src={profile.avatar_url} alt="" onError={hideOnError} />
+                    {profile.decoration_url && <img className="vc-stalkly-avatar-decoration" src={profile.decoration_url} alt="" onError={hideOnError} />}
+                </span>
+            )}
+            <div className="vc-stalkly-identity">
+                <div className="vc-stalkly-identity-name">
+                    <span className="vc-stalkly-title" title={profile.name}>{profile.name}</span>
+                    {profile.status && (
+                        <span className="vc-stalkly-presence" data-status={profile.status}
+                            title={profile.status} role="img" aria-label={`Presence: ${profile.status}`} />
+                    )}
+                </div>
+                {(profile.handle || hasBadges) && (
+                    <div className="vc-stalkly-byline">
+                        {profile.handle && <span className="vc-stalkly-handle">@{profile.handle}</span>}
+                        {hasBadges && profile.badges.map(badge => <ProfileBadge key={badge.id} badge={badge} />)}
+                    </div>
                 )}
+                <span className="vc-stalkly-muted vc-stalkly-profile-context" title={profileContext}>{profileContext}</span>
             </div>
-
-            {statsHidden ? (
-                <div className="vc-stalkly-muted">Stats hidden by user</div>
-            ) : (
-                <div className="vc-stalkly-stats-grid">
-                    {([
-                        ["Messages", stats.messages.toLocaleString()],
-                        ["Voice", stats.voice_text],
-                        ["Streak", stats.streak],
-                        ["Rank", isGuildScoped && stats.rank ? `#${stats.rank}` : "—"],
-                    ] as const).map(([label, value]) => (
-                        <div className="vc-stalkly-stat" key={label}>
-                            <span className="vc-stalkly-stat-value">{value}</span>
-                            <span className="vc-stalkly-stat-label">{label}</span>
-                        </div>
-                    ))}
-                </div>
+            {profileUrl && (
+                <Button type="button" variant="none" size="xs" className="vc-stalkly-action" onClick={() => openStalklyLink(profileUrl)}>
+                    Website <OpenExternalIcon aria-hidden="true" />
+                </Button>
             )}
+        </header>
+    );
+}
 
-            {settings.store.showBadges && profile.badges.some(b => b.icon) && (
-                <div className="vc-stalkly-badges">
-                    {profile.badges.filter(b => b.icon).map(b => (
-                        <img
-                            key={b.id}
-                            src={b.icon}
-                            alt={b.id}
-                            title={b.description}
-                            className="vc-stalkly-badge"
-                            onError={hideOnError}
-                        />
-                    ))}
-                </div>
-            )}
+function ProfileOverview({ profile }: { profile: StalklyUser; }) {
+    const { stats, hidden_tabs: hiddenTabs } = profile;
+    const messagesVisible = !hiddenTabs.includes("messages");
+    const voiceVisible = !hiddenTabs.includes("voice");
+    const metricGroups = [
+        {
+            id: "primary",
+            metrics: [
+                messagesVisible && { label: "Messages", value: stats.messages.toLocaleString(), Icon: NotesIcon },
+                voiceVisible && { label: "Voice time", value: stats.voice_text, Icon: Microphone }
+            ].filter(metric => metric !== false)
+        },
+        {
+            id: "secondary",
+            metrics: [
+                messagesVisible && { label: "Level", value: stats.level.toLocaleString(), Icon: UpArrowIcon },
+                messagesVisible && voiceVisible && { label: "Activity streak", value: `${stats.streak.toLocaleString()}d`, Icon: ClockIcon },
+                messagesVisible && profile.scope.type === "guild" && stats.rank > 0 && { label: "Server rank", value: `#${stats.rank.toLocaleString()}`, Icon: OwnerCrownIcon }
+            ].filter(metric => metric !== false)
+        }
+    ];
+    const showHourly = messagesVisible && voiceVisible && stats.hourly?.length === 24 && stats.hourly.some(value => value > 0);
 
-            {!statsHidden && trackedGuilds.length > 0 && (
-                <div className="vc-stalkly-guilds">
-                    {[...trackedGuilds]
-                        .sort((a, b) => b.messages - a.messages)
-                        .map(g => (
-                            <div className="vc-stalkly-guild-row" key={g.id}>
-                                {g.icon_url
-                                    ? <img src={g.icon_url} alt={g.name} className="vc-stalkly-guild-icon" onError={hideOnError} />
-                                    : <div className="vc-stalkly-guild-icon vc-stalkly-guild-icon-fallback">{g.name.charAt(0)}</div>
-                                }
-                                <div className="vc-stalkly-guild-info">
-                                    <span className="vc-stalkly-guild-name">{g.name}</span>
-                                    <span className="vc-stalkly-guild-stats">
-                                        {g.messages.toLocaleString()} msgs · {g.voice_text} voice
-                                    </span>
-                                </div>
+    return (
+        <section className="vc-stalkly-section vc-stalkly-overview" aria-label="Stalkly statistics">
+            <div className="vc-stalkly-overview-metrics">
+                {metricGroups.map(({ id, metrics }) => !!metrics.length && (
+                    <div key={id} className={`vc-stalkly-stats-grid vc-stalkly-stats-grid--${id}`}>
+                        {metrics.map(metric => (
+                            <div className="vc-stalkly-stat" key={metric.label}>
+                                <span className="vc-stalkly-stat-label"><metric.Icon aria-hidden="true" />{metric.label}</span>
+                                <span className="vc-stalkly-stat-value">{metric.value}</span>
                             </div>
                         ))}
-                </div>
+                    </div>
+                ))}
+                {!messagesVisible && !voiceVisible && <span className="vc-stalkly-muted">Message and voice stats are hidden.</span>}
+                {messagesVisible && stats.xp_next > 0 && (
+                    <div className="vc-stalkly-progress">
+                        <div>
+                            <span>Level progress</span>
+                            <span>{stats.xp.toLocaleString()} / {stats.xp_next.toLocaleString()} XP</span>
+                        </div>
+                        <progress aria-label="Level progress" value={stats.xp} max={stats.xp_next} />
+                    </div>
+                )}
+            </div>
+            {showHourly && <ActivityChart title="Global activity · UTC" series={stats.hourly} countLabel="events" />}
+        </section>
+    );
+}
+
+function ProfileContent({ userId, guildId, apiKey }: {
+    userId: string; guildId: string | null; apiKey: string;
+}) {
+    const [profileHidden, setProfileHidden] = useState(false);
+    const [profile, error, pending] = useAwaiter(() => getStalklyProfile(apiKey, userId, guildId));
+
+    if (pending) return <div className="vc-stalkly-card vc-stalkly-muted" role="status">Loading Stalkly profile…</div>;
+    if (!profile || profileHidden) {
+        return (
+            <section className="vc-stalkly-card" aria-label="Stalkly">
+                <span className="vc-stalkly-muted" role="status">{profileHidden ? "This member has hidden their Stalkly profile." : errorMessage(error)}</span>
+            </section>
+        );
+    }
+
+    return (
+        <>
+            <ProfileHeader profile={profile} />
+            <StalklyDetailSections profile={profile} apiKey={apiKey}
+                overview={<ProfileOverview profile={profile} />} hideProfile={setProfileHidden} />
+        </>
+    );
+}
+
+function StalklyPanel({ user }: { user?: ProfileUser; }) {
+    const { apiKey, scopeToGuild } = settings.use(["apiKey", "scopeToGuild"]);
+    const selectedGuildId = useStateFromStores([SelectedGuildStore], () => SelectedGuildStore.getGuildId());
+    const guildId = scopeToGuild ? selectedGuildId : null;
+    const key = apiKey.trim();
+
+    if (!user || user.bot) return null;
+    return (
+        <div className="vc-stalkly-tab">
+            {key ? <ProfileContent key={JSON.stringify([user.id, guildId, key])} userId={user.id} guildId={guildId} apiKey={key} /> : (
+                <section className="vc-stalkly-card" aria-label="Stalkly setup">
+                    <span className="vc-stalkly-muted">Connect your Stalkly account to see profile stats.</span>
+                    <Button type="button" variant="none" size="small" className="vc-stalkly-action vc-stalkly-action--primary"
+                        onClick={() => openPluginModal(Vencord.Plugins.plugins.StalklyProfile)}>
+                        Add API key
+                    </Button>
+                </section>
             )}
         </div>
     );
 }
 
+function StalklyLauncher({ user, variant = "popout" }: { user?: ProfileUser; variant?: LauncherVariant; }) {
+    if (!user || user.bot) return null;
+
+    return (
+        <div className={`vc-stalkly-launcher vc-stalkly-launcher--${variant}`}>
+            <Button type="button" variant="none" className="vc-stalkly-launch-button"
+                aria-haspopup="dialog" onClick={() => openStalklyModal(user)}>
+                <span><EyeIcon aria-hidden="true" />Stalkly</span>
+                <RightArrow aria-hidden="true" />
+            </Button>
+        </div>
+    );
+}
+
+const SafeStalklyPanel = ErrorBoundary.wrap(StalklyPanel, { noop: true });
+const stalklyMenu: NavContextMenuPatchCallback = (children, { user }: { user?: User; }) => {
+    if (!user || user.bot) return;
+
+    children.push(
+        <Menu.MenuItem id="vc-stalkly-profile" label="View Stalkly profile" action={() => openStalklyModal(user)} />
+    );
+};
+
 export default definePlugin({
     name: "StalklyProfile",
-    description: "Shows Stalkly (stalkly.me) stats — messages, voice time, level, rank, streak — on member profile popouts",
+    description: "Explore Stalkly profile stats, activity, voice and messages inside Discord.",
     authors: [{ name: "emirhan", id: 0n }],
 
     settings,
-
-    start() {
-        if (settings.store.apiKey?.trim()) ensureStalklyCspAllowed();
+    settingsAboutComponent: ConnectionSettings,
+    contextMenus: {
+        "user-context": stalklyMenu,
+        "user-profile-actions": stalklyMenu,
+        "user-profile-overflow-menu": stalklyMenu
     },
+    start() {
+        if (settings.store.apiKey.trim()) void ensureStalklyCspAllowed();
+    },
+    stop: clearStalklySession,
 
     patches: [
         {
@@ -149,60 +242,31 @@ export default definePlugin({
         {
             find: ".SIDEBAR,disableToolbar:",
             replacement: {
-                match: /user:(\i),widgets:.{0,100}?\}\),(?=.{0,100}unownedWishlistItems:\i,wishlistId:\i)/,
+                match: /user:(\i),widgets:.{0,100}?\}\),(?=.{0,100}user:\i,currentUser:\i)/,
                 replace: '$&$self.renderStalklyCard({user:$1,variant:"sidebar"}),'
             }
         },
         {
             find: ".BOT_DATA_ACCESS?(",
+            group: true,
             replacement: [
                 {
-                    match: /\i\.useEffect.{0,100}(\i)\[0\]\.section/,
-                    replace: "$self.pushStalklySection($1,arguments[0].user);$&"
+                    match: /items:(\i),initialSection:(\i),onClose:(\i)\}=(\i),/,
+                    replace: "items:vcStalklyItems,initialSection:$2,onClose:$3}=$4,$1=$self.addStalklySection(vcStalklyItems,$4.user),"
                 },
                 {
-                    match: /\(0,\i\.jsx\)\(\i,\{items:\i,section:(\i)/,
-                    replace: "$1==='STALKLY'?$self.renderStalklyTab(arguments[0]):$&"
-                },
-                {
-                    match: /className:\i\.\i(?=,type:"top")/,
-                    replace: '$& + " vc-stalkly-modal-tab-bar"'
-                }
-            ]
-        },
-        {
-            find: ".WIDGETS?",
-            replacement: [
-                {
-                    match: /(\i)=(\i)\.find\(\i=>\i\.section===(\i)\)\?\?\2\[0\];return \1\.section!==\3&&(\i)\(\1\.section\),/,
-                    replace: "$1=($self.pushStalklySection($2,arguments[0].user),$2.find(e=>e.section===$3)??$2[0]);return $1.section!==$3&&$4($1.section),"
-                },
-                {
-                    match: /children:(?=.{0,100}?component:.+?section:(\i(?:\.\i)*))/,
-                    replace: "$&$1==='STALKLY'?$self.renderStalklyTab(arguments[0]):"
-                },
-                {
-                    match: /type:"top",/,
-                    replace: '$&className:"vc-stalkly-modal-tab-bar-v2",'
+                    match: /((\i)===\i\.\i\.BOT_DATA_ACCESS\?\(0,\i\.jsx\)\(\i,\{user:(\i)\}\)):null/,
+                    replace: '$1:$2==="STALKLY"?$self.renderStalklyTab({user:$3}):null'
                 }
             ]
         }
     ],
 
-    pushStalklySection(sections: any[], user: User) {
-        try {
-            if (user.bot || patchedSections.has(sections)) return;
-            patchedSections.add(sections);
-            sections.push({ text: "Stalkly", section: "STALKLY" });
-        } catch { }
+    addStalklySection(sections: { text: string; section: string; }[], user?: User) {
+        if (!user || user.bot) return sections;
+        return [...sections, { text: "Stalkly", section: "STALKLY" }];
     },
 
-    renderStalklyCard: ErrorBoundary.wrap(StalklyCard, { noop: true }),
-
-    renderStalklyTab: ErrorBoundary.wrap(({ user }: { user: User; }) => (
-        <div className="vc-stalkly-tab">
-            <StalklyCard user={user} variant="tab" />
-            <StalklyDetailSections user={user} />
-        </div>
-    ), { noop: true })
+    renderStalklyCard: ErrorBoundary.wrap(StalklyLauncher, { noop: true }),
+    renderStalklyTab: SafeStalklyPanel
 });
